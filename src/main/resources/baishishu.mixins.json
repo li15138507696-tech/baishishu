@@ -1,0 +1,19 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "net.baishishu.mixin",
+  "plugin": "net.baishishu.mixin.JingJieBaoCunMixinPlugin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "JingJieBaoCunMixin",
+    "JingJieBaoCun1122Mixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "overrides": {
+    "mixins": {
+      "baishishu": true
+    }
+  }
+}

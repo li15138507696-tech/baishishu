@@ -1,0 +1,29 @@
+# Gradle / Build outputs
+.gradle/
+build/
+_build/
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+out/
+Thumbs.db
+.DS_Store
+
+# Logs
+*_log.txt
+*.log
+
+# Local reverse-engineering, capture, and temporary media folders
+_analysis/
+capture-instance/
+capture-tools/
+capture-launch.py
+.film/
+film.html
+intro-*.html
+archive/
+assets/
+design/
+libs/

@@ -1,0 +1,17 @@
+pluginManagement {
+    // 本机 maven.neoforged.net 不可达（DNS 污染 + CDN IP 被封），因此不使用 MDG，
+    // 改为「纯 java 插件 + 启动器已落地的 NeoForge 产物（file 依赖）」，全程离线。
+    repositories {
+        maven { name = 'GradlePluginPortal'; url = 'https://plugins.gradle.org/m2' }
+        mavenCentral()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        mavenCentral()
+    }
+}
+
+rootProject.name = 'baishishu'

@@ -1,0 +1,293 @@
+import groovy.json.JsonSlurper
+
+plugins {
+    id 'java'
+}
+
+group = 'net.baishishu'
+
+def versionFile = file('version.properties')
+if (!versionFile.isFile()) {
+    throw new GradleException("缺少 version.properties（版本号唯一来源）")
+}
+def modVersion = new Properties().with { p ->
+    versionFile.withInputStream { p.load(it) }
+    p.getProperty('version')
+}
+if (modVersion == null || modVersion.trim().isEmpty()) {
+    throw new GradleException("version.properties 里没有 version=…")
+}
+version = modVersion.trim()
+
+base {
+    archivesName = 'baishishu'
+}
+
+// 直接用运行 Gradle 的 JDK 21 编译（JAVA_HOME 由构建命令指定）。
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+// ---------------------------------------------------------------------------
+// 离线编译 classpath（与整合包运行期同一套产物）
+// ---------------------------------------------------------------------------
+def minecraftDir = file(project.findProperty('baishishu.minecraftDir') ?: 'D:/game/mcmod/1/.minecraft')
+def localLibraries = new File(minecraftDir, 'libraries')
+
+def findNeoForgeProfile = { File mcDir ->
+    def versionsDir = new File(mcDir, 'versions')
+    if (!versionsDir.isDirectory()) {
+        return null
+    }
+    def best = null
+    def bestCount = -1
+    versionsDir.eachDir { dir ->
+        dir.listFiles()?.each { f ->
+            if (f.isFile() && f.name.toLowerCase().endsWith('.json')) {
+                try {
+                    def parsed = new JsonSlurper().parse(f, 'UTF-8')
+                    def gameArgs = parsed.arguments?.game?.findAll { it instanceof String }
+                    if (gameArgs != null && gameArgs.any { it == '--fml.neoForgeVersion' }) {
+                        int count = parsed.libraries?.size() ?: 0
+                        if (count > bestCount) {
+                            bestCount = count
+                            best = parsed
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+    return best
+}
+
+def profile = findNeoForgeProfile(minecraftDir)
+if (profile == null) {
+    throw new GradleException("未在 ${minecraftDir}/versions 下找到 NeoForge profile，请检查 gradle.properties 的 baishishu.minecraftDir")
+}
+
+def gameArgs = profile.arguments.game.findAll { it instanceof String }
+def argValue = { String key -> gameArgs[gameArgs.indexOf(key) + 1] }
+def neoforgeVersion = argValue('--fml.neoForgeVersion')
+def mcVersion = argValue('--fml.mcVersion')
+def neoFormVersion = argValue('--fml.neoFormVersion')
+
+def coreJars = [
+        new File(localLibraries, "net/neoforged/neoforge/${neoforgeVersion}/neoforge-${neoforgeVersion}-client.jar"),
+        new File(localLibraries, "net/minecraft/client/${mcVersion}-${neoFormVersion}/client-${mcVersion}-${neoFormVersion}-srg.jar"),
+        new File(localLibraries, "net/neoforged/neoforge/${neoforgeVersion}/neoforge-${neoforgeVersion}-universal.jar"),
+].findAll { it.isFile() }
+if (coreJars.isEmpty()) {
+    throw new GradleException("未找到 NeoForge ${neoforgeVersion} 的 client/srg/universal 产物")
+}
+
+def runtimeClasspath = []
+profile.libraries.each { lib ->
+    def p = lib.downloads?.artifact?.path
+    if (p != null) {
+        def f = new File(localLibraries, p)
+        if (f.isFile()) {
+            runtimeClasspath << f
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 蛊真人本体：外层整包是 JiJ 库，真正的本体在 META-INF/jarjar/ 里。
+// 这里在构建期把它连同内嵌依赖一起解出来，仅供编译期使用。
+// ---------------------------------------------------------------------------
+// 注意：gradle.properties 按 ISO-8859-1 读取，不能在里面放中文路径；
+// 路径直接写在 build.gradle（UTF-8 源码）里，需要覆盖时用 -Pbaishishu.baseJar=...
+def baseJarProp = project.findProperty('baishishu.baseJar')
+def baseJar = baseJarProp ? new File(baseJarProp)
+        : new File('D:/daima/mcmod/蛊真人本体/guzhenrn蛊真人模组本体10.4.jar')
+// 产物后缀：区分「为哪个本体版本编译」。10.4 与 10.20 的内嵌本体字节一致，
+// 但外层整包（guzhenren_library）不同，所以仍按整包版本打标。
+def baseSuffix = (project.findProperty('baishishu.baseSuffix') ?: '10.4').toString().trim()
+// 产物中文名前缀：百世书10.4.jar。
+def artifactBase = (project.findProperty('baishishu.artifactBase') ?: '百世书').toString().trim()
+def extractedCore = new File(projectDir, '_analysis/gz_core_1020.jar')
+def coreSource = baseJar.isFile() ? baseJar : null
+def extractedDir = layout.buildDirectory.dir('base-core').get().asFile
+
+def extractBaseCore = tasks.register('extractBaseCore') {
+    inputs.files(coreSource != null ? [coreSource] : (extractedCore.isFile() ? [extractedCore] : []))
+    outputs.dir(extractedDir)
+    doLast {
+        def out = extractedDir
+        out.mkdirs()
+        // 旧逻辑只看 .done，换整包后不会重新解包。这里用「路径+大小+修改时间」指纹，
+        // 换 10.4 / 10.20 / 11.22 整包时必定重新解出内嵌本体。
+        def source = coreSource != null ? coreSource : extractedCore
+        def fingerprint = "${source.absolutePath}|${source.length()}|${source.lastModified()}"
+        def stamp = new File(out, '.source')
+        def coreJarInOut = new File(out, 'guzhenren-0.1-neoforge-1.21.1.jar')
+        if (stamp.isFile() && coreJarInOut.isFile() && stamp.text == fingerprint) {
+            return
+        }
+        // 清掉上一次的产物，避免新旧内嵌 jar 混在 classpath 上
+        out.listFiles()?.each { f -> if (f.isFile()) { f.delete() } }
+        if (coreSource == null) {
+            // 外层整包不可读时，直接用已解出的内嵌本体（SHA-256 与 10.4 内层一致）
+            if (!extractedCore.isFile()) {
+                throw new GradleException("找不到蛊真人整包：${baseJar}，也没有 ${extractedCore}")
+            }
+            coreJarInOut.withOutputStream { os -> os << extractedCore.newInputStream() }
+            logger.lifecycle("baishishu: 使用已解出的内嵌本体 ${extractedCore}")
+            stamp.text = fingerprint
+            return
+        }
+        int n = 0
+        new java.util.zip.ZipFile(coreSource).withCloseable { zip ->
+            zip.entries().each { e ->
+                if (!e.directory && e.name.startsWith('META-INF/jarjar/') && e.name.endsWith('.jar')) {
+                    def target = new File(out, e.name.substring('META-INF/jarjar/'.length()))
+                    target.withOutputStream { os -> zip.getInputStream(e).withCloseable { is -> os << is } }
+                    n++
+                }
+            }
+        }
+        if (n == 0) {
+            throw new GradleException("整包里没有 META-INF/jarjar/*.jar：${coreSource}")
+        }
+        logger.lifecycle("baishishu: 从 ${coreSource.name} 解出 ${n} 个内嵌 jar 到 ${out}")
+        stamp.text = fingerprint
+    }
+}
+
+dependencies {
+    compileOnly files(coreJars)
+    compileOnly files(runtimeClasspath)
+    // 注意：这里必须是 fileTree（延迟解析）而不是 files(extractedDir.listFiles())。
+    // listFiles() 在配置阶段就会求值，clean 之后目录是空的 → 内嵌本体不在 classpath 上，
+    // 2400 多个 gen mixin 全部编译失败。fileTree 在任务执行时才展开，晚于 extractBaseCore。
+    compileOnly fileTree(dir: extractedDir, include: '**/*.jar')
+    testImplementation files(runtimeClasspath.findAll {
+        it.name.startsWith('asm') || it.name.contains('mixin') || it.name.startsWith('slf4j')
+    })
+}
+
+tasks.named('compileJava') { dependsOn extractBaseCore }
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    // Gradle runs on JDK 21; sourceCompatibility/targetCompatibility above keep Java 21 bytecode.
+    // 本机以 JDK 21 编译；避免 --release 读取受限的 ct.sym。
+    options.compilerArgs << '-proc:none'
+}
+
+// ---------------------------------------------------------------------------
+// 测试：本机离线、无 JUnit。所有回归都是零依赖 main() 断言，
+// 通过 JavaExec 真实执行，并挂到 test 任务上，使 `gradlew clean test build` 会跑。
+// ---------------------------------------------------------------------------
+tasks.register('pointRulesTest', JavaExec) {
+    group = 'verification'
+    description = '购点/旧存档折算回归（离线 main() 断言）'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.baishishu.core.PointRulesTest'
+}
+
+tasks.register('settlementJournalTest', JavaExec) {
+    group = 'verification'
+    description = 'WAL（CRC32C/尾部修复/中间损坏/多玩家隔离）回归，T06–T10'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.baishishu.settle.SettlementJournalTest'
+}
+
+tasks.register('settlementCodecTest', JavaExec) {
+    group = 'verification'
+    description = '前世快照/结算结果编解码与不可变性回归'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.baishishu.settle.SettlementCodecTest'
+}
+
+tasks.register('settlementCalculatorTest', JavaExec) {
+    group = 'verification'
+    description = '功绩计算回归（公式对齐 0.3.2 + 重放一致性）'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.baishishu.settle.SettlementCalculatorTest'
+}
+
+tasks.register('settlementEngineTest', JavaExec) {
+    group = 'verification'
+    description = '结算引擎回归 T01–T05 / T11–T20 / T24（含崩溃恢复与幂等）'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.baishishu.settle.SettlementEngineTest'
+}
+
+tasks.register('scrollMigrationTest', JavaExec) {
+    group = 'verification'
+    description = 'Schema 3→4 迁移回归 T21–T23 + 旧 SETTLED 对账'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.baishishu.data.ScrollMigrationTest'
+}
+
+tasks.register('jingJieCompatTest', JavaExec) {
+    group = 'verification'
+    description = '10.20 与 11.22 转世锚点双版本兼容及真实字节码核对'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.baishishu.mixin.JingJieBaoCunCompatTest'
+}
+
+tasks.register('biographyAndKarmaTest', JavaExec) {
+    group = 'verification'
+    description = '0.4.0 传记/因果记忆/11.22 反射签名 ASM 核对'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.baishishu.core.BiographyAndKarmaTest'
+}
+
+tasks.register('expansion050Test', JavaExec) {
+    group = 'verification'
+    description = '0.5.0 服务端配置/机制传承/江湖挑战/卷轴材质/11.22 扩展反射 ASM 核对'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'net.baishishu.core.Expansion050Test'
+}
+
+// `test` 本身没有 JUnit 用例，这里把离线断言挂进去，保证 test 任务不是空跑。
+tasks.named('test') {
+    dependsOn tasks.named('pointRulesTest'), tasks.named('settlementJournalTest'),
+            tasks.named('settlementCodecTest'), tasks.named('settlementCalculatorTest'),
+            tasks.named('settlementEngineTest'), tasks.named('scrollMigrationTest'),
+            tasks.named('jingJieCompatTest'), tasks.named('biographyAndKarmaTest'),
+            tasks.named('expansion050Test')
+}
+
+processResources {
+    def v = project.version
+    inputs.property('version', v)
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand(version: v)
+    }
+}
+
+jar {
+    // 产物命名：百世书 + 适配的本体版本，例如 百世书10.4.jar、百世书11.22.jar。
+    // mods.toml 里的 version 仍是纯语义版本（0.3.4），文件名只体现适配目标。
+    // 中文不能放进 gradle.properties（ISO-8859-1），默认值写在这里，可用 -P 覆盖。
+    archiveFileName = "${artifactBase}${baseSuffix}.jar"
+    manifest {
+        attributes(
+                'Specification-Title': 'baishishu',
+                'Specification-Vendor': 'baishishu',
+                'Specification-Version': '1',
+                'Implementation-Title': project.name,
+                'Implementation-Version': project.version,
+                'Implementation-Vendor': 'baishishu'
+        )
+    }
+}
+
+logger.lifecycle("baishishu: NeoForge ${neoforgeVersion} / MC ${mcVersion}-${neoFormVersion}，" +
+        "core jar ${coreJars.size()} 个，运行期依赖 ${runtimeClasspath.size()} 个，" +
+        "本体整包 ${baseJar.name}（产物后缀 -${baseSuffix}）")
